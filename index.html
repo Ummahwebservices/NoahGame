@@ -45,8 +45,8 @@
   const ctx = canvas.getContext('2d');
   const restartBtn = document.getElementById('restartBtn');
 
-  const WIDTH = 480;
-  const HEIGHT = 640;
+  const WIDTH = 800;
+  const HEIGHT = 600;
   canvas.width = WIDTH;
   canvas.height = HEIGHT;
 
@@ -98,13 +98,13 @@
     elapsedTime = 0;
     spawnTimer = 0;
     difficulty = {
-      spawnInterval: 90,   // frames between spawns, decreases over time
-      enemyFireChance: 0.006, // per enemy per frame, increases over time
+      spawnInterval: 120,  // frames between spawns, decreases over time
+      enemyFireChance: 0.004, // per enemy per frame, increases over time
       speedMultiplier: 1,
     };
 
     stars = [];
-    for (let i = 0; i < 80; i++) {
+    for (let i = 0; i < 130; i++) {
       stars.push({
         x: Math.random() * WIDTH,
         y: Math.random() * HEIGHT,
@@ -181,7 +181,7 @@
   // ---------- Spawning logic ----------
   function updateSpawning() {
     spawnTimer++;
-    const interval = Math.max(25, difficulty.spawnInterval - elapsedTime / 20);
+    const interval = Math.max(40, difficulty.spawnInterval - elapsedTime / 30);
     if (spawnTimer >= interval) {
       spawnTimer = 0;
       const roll = Math.random();
@@ -389,8 +389,8 @@
 
   function updateDifficulty() {
     elapsedTime++;
-    difficulty.enemyFireChance = Math.min(0.03, 0.006 + elapsedTime / 200000);
-    difficulty.speedMultiplier = 1 + elapsedTime / 3600;
+    difficulty.enemyFireChance = Math.min(0.02, 0.004 + elapsedTime / 300000);
+    difficulty.speedMultiplier = 1 + elapsedTime / 5400;
   }
 
   function updateStars() {
