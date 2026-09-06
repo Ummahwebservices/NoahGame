@@ -72,7 +72,7 @@
   // Every tunable gameplay number lives here so behaviour stays easy to audit.
   // ==========================================================================
   const CONFIG = {
-    width: 800,
+    width: 1000,
     height: 600,
     playerWidth: 28,
     playerHeight: 34,
@@ -176,7 +176,7 @@
 
     starfield.far = [];
     starfield.near = [];
-    for (let i = 0; i < 70; i++) {
+    for (let i = 0; i < 88; i++) {
       starfield.far.push({
         x: Math.random() * CONFIG.width,
         y: Math.random() * CONFIG.height,
@@ -184,7 +184,7 @@
         speed: Math.random() * 0.4 + 0.15,
       });
     }
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 75; i++) {
       starfield.near.push({
         x: Math.random() * CONFIG.width,
         y: Math.random() * CONFIG.height,
