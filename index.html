@@ -3,18 +3,39 @@
 <head>
 <meta charset="UTF-8">
 <title>Space Shooter</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&display=swap" rel="stylesheet">
 <style>
+  /*
+   * Visual direction: "Deep Signal" - a moody, atmospheric deep-space HUD.
+   * Palette (used consistently across ship, enemies, projectiles, background, UI):
+   *   --void    #070912  background base / empty space
+   *   --nebula  #1b2350  background gradient + far starfield + structural linework
+   *   --signal  #57e7d0  player ship, player bullets, HUD text/accents
+   *   --ember   #ff5d5d  straight-descent enemy ("Ember Drone"), hit-flash vignette
+   *   --solar   #ffb347  zigzag enemy ("Solar Flyer"), engine flame
+   *   --violet  #b083ff  formation enemy ("Violet Invader")
+   */
+  :root {
+    --void: #070912;
+    --nebula: #1b2350;
+    --signal: #57e7d0;
+    --ember: #ff5d5d;
+    --solar: #ffb347;
+    --violet: #b083ff;
+  }
   html, body {
     margin: 0;
     padding: 0;
-    background: #05060a;
+    background: var(--void);
     overflow: hidden;
     height: 100%;
   }
   #gameCanvas {
     display: block;
     margin: 0 auto;
-    background: #05060a;
+    background: var(--void);
   }
   #restartBtn {
     position: absolute;
@@ -22,17 +43,18 @@
     top: 60%;
     transform: translate(-50%, -50%);
     padding: 12px 28px;
-    font-size: 20px;
-    font-family: monospace;
-    background: #1a1f2e;
-    color: #fff;
-    border: 2px solid #4ad2ff;
-    border-radius: 6px;
+    font-size: 18px;
+    font-family: 'Share Tech Mono', monospace;
+    letter-spacing: 0.05em;
+    background: rgba(27, 35, 80, 0.85);
+    color: var(--signal);
+    border: 2px solid var(--signal);
+    border-radius: 4px;
     cursor: pointer;
     display: none;
   }
   #restartBtn:hover {
-    background: #2a3145;
+    background: rgba(87, 231, 208, 0.15);
   }
 </style>
 </head>
@@ -45,83 +67,172 @@
   const ctx = canvas.getContext('2d');
   const restartBtn = document.getElementById('restartBtn');
 
-  const WIDTH = 800;
-  const HEIGHT = 600;
-  canvas.width = WIDTH;
-  canvas.height = HEIGHT;
+  // ==========================================================================
+  // Configuration & palette
+  // Every tunable gameplay number lives here so behaviour stays easy to audit.
+  // ==========================================================================
+  const CONFIG = {
+    width: 800,
+    height: 600,
+    playerWidth: 28,
+    playerHeight: 34,
+    playerMaxSpeed: 5,      // top horizontal speed, matches the original instant-move speed
+    playerAccel: 1.2,       // px/frame^2 - reaches max speed in ~4-5 frames (a bit of "weight")
+    playerFriction: 0.8,    // velocity decay per frame when no direction key is held
+    playerBulletSpeed: 8,
+    enemyBulletSpeed: 4,
+    shotCooldownFrames: 6,  // minimum frames between player shots (prevents array flooding)
+    startingLives: 3,
+    invulnerabilityFrames: 90,
+    hitShakeFrames: 14,
+    hitFlashFrames: 14,
+    font: "'Share Tech Mono', monospace",
+  };
 
-  // ---------- State machine ----------
+  const PALETTE = {
+    void: '#070912',
+    nebula: '#1b2350',
+    signal: '#57e7d0',
+    ember: '#ff5d5d',
+    solar: '#ffb347',
+    violet: '#b083ff',
+  };
+
+  function colorForEnemyType(type) {
+    if (type === 'straight') return PALETTE.ember;
+    if (type === 'zigzag') return PALETTE.solar;
+    return PALETTE.violet; // formation
+  }
+
+  canvas.width = CONFIG.width;
+  canvas.height = CONFIG.height;
+
+  // ==========================================================================
+  // Game state machine
+  // ==========================================================================
   const STATE_PLAYING = 'playing';
   const STATE_GAME_OVER = 'gameover';
-  let state = STATE_PLAYING;
 
-  // ---------- Game constants ----------
-  const PLAYER_Y = HEIGHT - 60;
-  const PLAYER_SPEED = 5;
-  const PLAYER_BULLET_SPEED = 8;
-  const ENEMY_BULLET_SPEED = 4;
-  const PLAYER_WIDTH = 28;
-  const PLAYER_HEIGHT = 34;
+  // Loose top-level counters/timers grouped into one object instead of scattered globals.
+  const game = {
+    state: STATE_PLAYING,
+    score: 0,
+    lives: CONFIG.startingLives,
+    elapsedTime: 0,     // frames survived this run, drives the difficulty curve
+    spawnTimer: 0,
+    frameCount: 0,
+    lastShotFrame: -999,
+    shakeTimer: 0,      // frames remaining of camera shake (render-only, never affects hitboxes)
+    hitFlashTimer: 0,   // frames remaining of the red damage vignette
+  };
 
-  // ---------- Input ----------
-  const keys = {};
-  window.addEventListener('keydown', (e) => {
-    if (['ArrowLeft', 'ArrowRight', ' ', 'a', 'A', 'd', 'D'].includes(e.key)) {
-      e.preventDefault();
-    }
-    keys[e.key] = true;
-  });
-  window.addEventListener('keyup', (e) => {
-    keys[e.key] = false;
-  });
-
-  // ---------- Entities ----------
-  let player, playerBullets, enemyBullets, enemies, particles, stars;
-  let score, lives, elapsedTime, spawnTimer, formationSpawned;
+  // Difficulty ramps over the course of a run; see updateDifficulty() for the curve.
   let difficulty;
 
+  // All positioned things the game simulates, grouped by kind.
+  const entities = {
+    player: null,
+    enemies: [],       // typed enemy objects: { type: 'straight' | 'zigzag' | 'formation', ... }
+    formations: [],     // formation groups; each references its member enemies
+    playerBullets: [],
+    enemyBullets: [],
+    particles: [],      // 'debris' (flying fragments) and 'flash' (destruction pop)
+  };
+
+  // Two-depth starfield for a subtle parallax feel.
+  const starfield = { far: [], near: [] };
+
   function initGame() {
-    player = {
-      x: WIDTH / 2 - PLAYER_WIDTH / 2,
-      y: PLAYER_Y,
-      width: PLAYER_WIDTH,
-      height: PLAYER_HEIGHT,
+    entities.player = {
+      x: CONFIG.width / 2 - CONFIG.playerWidth / 2,
+      y: CONFIG.height - 60,
+      width: CONFIG.playerWidth,
+      height: CONFIG.playerHeight,
+      vx: 0,
       alive: true,
       invulnerableTimer: 0,
     };
-    playerBullets = [];
-    enemyBullets = [];
-    enemies = [];
-    particles = [];
-    score = 0;
-    lives = 3;
-    elapsedTime = 0;
-    spawnTimer = 0;
+    entities.enemies = [];
+    entities.formations = [];
+    entities.playerBullets = [];
+    entities.enemyBullets = [];
+    entities.particles = [];
+
+    game.state = STATE_PLAYING;
+    game.score = 0;
+    game.lives = CONFIG.startingLives;
+    game.elapsedTime = 0;
+    game.spawnTimer = 0;
+    game.frameCount = 0;
+    game.lastShotFrame = -999;
+    game.shakeTimer = 0;
+    game.hitFlashTimer = 0;
+
     difficulty = {
-      spawnInterval: 120,  // frames between spawns, decreases over time
-      enemyFireChance: 0.004, // per enemy per frame, increases over time
-      speedMultiplier: 1,
+      spawnInterval: 120,     // frames between spawns, shrinks over time (see updateSpawning)
+      enemyFireChance: 0.004, // probability an enemy fires on a given frame, grows over time
+      speedMultiplier: 1,     // scales enemy speed and bullet speed as the run goes on
     };
 
-    stars = [];
-    for (let i = 0; i < 130; i++) {
-      stars.push({
-        x: Math.random() * WIDTH,
-        y: Math.random() * HEIGHT,
-        size: Math.random() * 2 + 0.5,
-        speed: Math.random() * 1.2 + 0.3,
+    starfield.far = [];
+    starfield.near = [];
+    for (let i = 0; i < 70; i++) {
+      starfield.far.push({
+        x: Math.random() * CONFIG.width,
+        y: Math.random() * CONFIG.height,
+        size: Math.random() * 1.2 + 0.4,
+        speed: Math.random() * 0.4 + 0.15,
+      });
+    }
+    for (let i = 0; i < 60; i++) {
+      starfield.near.push({
+        x: Math.random() * CONFIG.width,
+        y: Math.random() * CONFIG.height,
+        size: Math.random() * 1.6 + 0.8,
+        speed: Math.random() * 1.1 + 0.5,
       });
     }
 
-    state = STATE_PLAYING;
     restartBtn.style.display = 'none';
   }
 
-  // ---------- Enemy factory ----------
+  // ==========================================================================
+  // Input handling
+  // ==========================================================================
+  const keys = {};
+
+  function setupInput() {
+    window.addEventListener('keydown', (e) => {
+      if (['ArrowLeft', 'ArrowRight', ' ', 'a', 'A', 'd', 'D'].includes(e.key)) {
+        e.preventDefault();
+      }
+      keys[e.key] = true;
+    });
+    window.addEventListener('keyup', (e) => {
+      keys[e.key] = false;
+    });
+    restartBtn.addEventListener('click', initGame);
+  }
+
+  function isLeftPressed() {
+    return !!(keys['ArrowLeft'] || keys['a'] || keys['A']);
+  }
+  function isRightPressed() {
+    return !!(keys['ArrowRight'] || keys['d'] || keys['D']);
+  }
+  function isFirePressed() {
+    return !!keys[' '];
+  }
+
+  // ==========================================================================
+  // Spawning
+  // Enemy factories are kept separate from the timing logic that decides
+  // *when* and *what* to spawn, so difficulty tuning stays in one place.
+  // ==========================================================================
   function spawnStraightEnemy() {
-    enemies.push({
+    entities.enemies.push({
       type: 'straight',
-      x: Math.random() * (WIDTH - 30),
+      x: Math.random() * (CONFIG.width - 30),
       y: -30,
       width: 26,
       height: 22,
@@ -133,9 +244,9 @@
   }
 
   function spawnZigzagEnemy() {
-    enemies.push({
+    entities.enemies.push({
       type: 'zigzag',
-      x: Math.random() * (WIDTH - 30),
+      x: Math.random() * (CONFIG.width - 30),
       y: -30,
       width: 26,
       height: 22,
@@ -147,10 +258,12 @@
   }
 
   function spawnFormation() {
+    // A row of 4-5 enemies that move as one block and drop down when they hit an edge,
+    // mirroring a simplified Space Invaders formation.
     const count = 4 + Math.floor(Math.random() * 2); // 4 or 5
     const spacing = 50;
     const totalWidth = (count - 1) * spacing;
-    const startX = (WIDTH - totalWidth) / 2;
+    const startX = (CONFIG.width - totalWidth) / 2;
     const formationId = Date.now() + Math.random();
     const formation = {
       id: formationId,
@@ -170,22 +283,21 @@
         alive: true,
         formationId: formationId,
       };
-      enemies.push(enemy);
+      entities.enemies.push(enemy);
       formation.members.push(enemy);
     }
-    formations.push(formation);
+    entities.formations.push(formation);
   }
 
-  let formations = [];
-
-  // ---------- Spawning logic ----------
   function updateSpawning() {
-    spawnTimer++;
-    const interval = Math.max(40, difficulty.spawnInterval - elapsedTime / 30);
-    if (spawnTimer >= interval) {
-      spawnTimer = 0;
+    game.spawnTimer++;
+    // Spawn interval shrinks as elapsedTime grows, but never below 40 frames -
+    // this is the main "spawn rate increases over time" difficulty lever.
+    const interval = Math.max(40, difficulty.spawnInterval - game.elapsedTime / 30);
+    if (game.spawnTimer >= interval) {
+      game.spawnTimer = 0;
       const roll = Math.random();
-      if (roll < 0.15 && enemies.length < 20) {
+      if (roll < 0.15 && entities.enemies.length < 20) {
         spawnFormation();
       } else if (roll < 0.55) {
         spawnStraightEnemy();
@@ -195,68 +307,73 @@
     }
   }
 
-  // ---------- Update ----------
-  function updatePlayer() {
-    if (!player.alive) return;
-    if (keys['ArrowLeft'] || keys['a'] || keys['A']) {
-      player.x -= PLAYER_SPEED;
-    }
-    if (keys['ArrowRight'] || keys['d'] || keys['D']) {
-      player.x += PLAYER_SPEED;
-    }
-    player.x = Math.max(0, Math.min(WIDTH - player.width, player.x));
+  // ==========================================================================
+  // Update / physics
+  // ==========================================================================
+  function updatePlayerMovement() {
+    const p = entities.player;
+    if (!p.alive) return;
 
-    if (keys[' ']) {
+    const left = isLeftPressed();
+    const right = isRightPressed();
+    if (left && !right) {
+      p.vx -= CONFIG.playerAccel;
+    } else if (right && !left) {
+      p.vx += CONFIG.playerAccel;
+    } else {
+      p.vx *= CONFIG.playerFriction; // ease back to a stop with no input
+    }
+    p.vx = Math.max(-CONFIG.playerMaxSpeed, Math.min(CONFIG.playerMaxSpeed, p.vx));
+    p.x += p.vx;
+    p.x = Math.max(0, Math.min(CONFIG.width - p.width, p.x));
+
+    if (isFirePressed()) {
       firePlayerBullet();
     }
-
-    if (player.invulnerableTimer > 0) {
-      player.invulnerableTimer--;
+    if (p.invulnerableTimer > 0) {
+      p.invulnerableTimer--;
     }
   }
 
-  let lastShotFrame = -999;
-  const SHOT_MIN_GAP = 6; // frames, prevents literal every-frame spam from flooding array
-  let frameCount = 0;
-
   function firePlayerBullet() {
-    if (frameCount - lastShotFrame < SHOT_MIN_GAP) return;
-    lastShotFrame = frameCount;
-    playerBullets.push({
-      x: player.x + player.width / 2 - 2,
-      y: player.y,
+    if (game.frameCount - game.lastShotFrame < CONFIG.shotCooldownFrames) return;
+    game.lastShotFrame = game.frameCount;
+    const p = entities.player;
+    entities.playerBullets.push({
+      x: p.x + p.width / 2 - 2,
+      y: p.y,
       width: 4,
       height: 12,
     });
   }
 
-  function updateBullets() {
-    for (const b of playerBullets) {
-      b.y -= PLAYER_BULLET_SPEED;
+  function updateProjectiles() {
+    for (const b of entities.playerBullets) {
+      b.y -= CONFIG.playerBulletSpeed;
     }
-    playerBullets = playerBullets.filter((b) => b.y + b.height > 0);
+    entities.playerBullets = entities.playerBullets.filter((b) => b.y + b.height > 0);
 
-    for (const b of enemyBullets) {
-      b.y += ENEMY_BULLET_SPEED * difficulty.speedMultiplier;
+    for (const b of entities.enemyBullets) {
+      b.y += CONFIG.enemyBulletSpeed * difficulty.speedMultiplier;
     }
-    enemyBullets = enemyBullets.filter((b) => b.y < HEIGHT);
+    entities.enemyBullets = entities.enemyBullets.filter((b) => b.y < CONFIG.height);
   }
 
   function updateEnemies() {
-    for (const e of enemies) {
+    for (const e of entities.enemies) {
       if (!e.alive) continue;
       if (e.type === 'straight') {
         e.y += e.vy;
       } else if (e.type === 'zigzag') {
         e.x += e.vx;
         e.y += e.vy;
-        if (e.x <= 0 || e.x + e.width >= WIDTH) {
+        if (e.x <= 0 || e.x + e.width >= CONFIG.width) {
           e.vx *= -1;
         }
       }
-      // enemy firing
+      // Enemies fire downward at random; enemyFireChance grows via updateDifficulty().
       if (Math.random() < difficulty.enemyFireChance) {
-        enemyBullets.push({
+        entities.enemyBullets.push({
           x: e.x + e.width / 2 - 2,
           y: e.y + e.height,
           width: 4,
@@ -265,14 +382,22 @@
       }
     }
 
-    // formation movement
-    for (const f of formations) {
+    updateFormations();
+
+    entities.enemies = entities.enemies.filter((e) => e.alive && e.y < CONFIG.height + 40);
+  }
+
+  function updateFormations() {
+    for (const f of entities.formations) {
       const members = f.members.filter((m) => m.alive);
       if (members.length === 0) continue;
+
+      // Check if the next step would push any member past an edge, before moving anyone -
+      // this keeps the whole block in lockstep like classic Space Invaders.
       let hitEdge = false;
       for (const m of members) {
         const nextX = m.x + f.speed * f.dir;
-        if (nextX <= 0 || nextX + m.width >= WIDTH) {
+        if (nextX <= 0 || nextX + m.width >= CONFIG.width) {
           hitEdge = true;
         }
       }
@@ -289,7 +414,7 @@
       for (const m of members) {
         m.y += f.vy;
         if (Math.random() < difficulty.enemyFireChance) {
-          enemyBullets.push({
+          entities.enemyBullets.push({
             x: m.x + m.width / 2 - 2,
             y: m.y + m.height,
             width: 4,
@@ -298,12 +423,80 @@
         }
       }
     }
-    formations = formations.filter((f) => f.members.some((m) => m.alive));
-
-    // remove offscreen or dead enemies
-    enemies = enemies.filter((e) => e.alive && e.y < HEIGHT + 40);
+    entities.formations = entities.formations.filter((f) => f.members.some((m) => m.alive));
   }
 
+  function updateDifficulty() {
+    game.elapsedTime++;
+    // Enemy fire chance climbs slowly and caps at 0.02/frame per enemy.
+    difficulty.enemyFireChance = Math.min(0.02, 0.004 + game.elapsedTime / 300000);
+    // Speed multiplier scales enemy and bullet speed a little more each minute survived.
+    difficulty.speedMultiplier = 1 + game.elapsedTime / 5400;
+  }
+
+  function updateStarfield() {
+    for (const s of starfield.far) {
+      s.y += s.speed;
+      if (s.y > CONFIG.height) {
+        s.y = 0;
+        s.x = Math.random() * CONFIG.width;
+      }
+    }
+    for (const s of starfield.near) {
+      s.y += s.speed;
+      if (s.y > CONFIG.height) {
+        s.y = 0;
+        s.x = Math.random() * CONFIG.width;
+      }
+    }
+  }
+
+  function updateEffects() {
+    if (game.shakeTimer > 0) game.shakeTimer--;
+    if (game.hitFlashTimer > 0) game.hitFlashTimer--;
+  }
+
+  // ==========================================================================
+  // Particles (debris + destruction flash) - purely visual, never collide.
+  // ==========================================================================
+  function spawnExplosion(x, y, color) {
+    for (let i = 0; i < 10; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = Math.random() * 3 + 1;
+      entities.particles.push({
+        kind: 'debris',
+        x, y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        life: 20 + Math.random() * 10,
+        maxLife: 30,
+        color,
+      });
+    }
+    // A single bright pop at the moment of destruction, on top of the flying debris.
+    entities.particles.push({
+      kind: 'flash',
+      x, y,
+      vx: 0,
+      vy: 0,
+      life: 10,
+      maxLife: 10,
+      color,
+    });
+  }
+
+  function updateParticles() {
+    for (const p of entities.particles) {
+      p.x += p.vx;
+      p.y += p.vy;
+      p.life--;
+    }
+    entities.particles = entities.particles.filter((p) => p.life > 0);
+  }
+
+  // ==========================================================================
+  // Collision detection
+  // ==========================================================================
   function rectsOverlap(a, b) {
     return (
       a.x < b.x + b.width &&
@@ -313,224 +506,357 @@
     );
   }
 
-  function spawnExplosion(x, y, color) {
-    for (let i = 0; i < 10; i++) {
-      const angle = Math.random() * Math.PI * 2;
-      const speed = Math.random() * 3 + 1;
-      particles.push({
-        x, y,
-        vx: Math.cos(angle) * speed,
-        vy: Math.sin(angle) * speed,
-        life: 20 + Math.random() * 10,
-        color,
-      });
-    }
-  }
-
-  function updateParticles() {
-    for (const p of particles) {
-      p.x += p.vx;
-      p.y += p.vy;
-      p.life--;
-    }
-    particles = particles.filter((p) => p.life > 0);
-  }
-
   function checkCollisions() {
-    // player bullets vs enemies
-    for (const b of playerBullets) {
-      for (const e of enemies) {
+    checkPlayerBulletsVsEnemies();
+
+    if (!entities.player.alive) return;
+
+    // Skip damage checks entirely while the post-hit invulnerability window is active.
+    if (entities.player.invulnerableTimer <= 0) {
+      checkEnemyBulletsVsPlayer();
+      checkEnemiesVsPlayer();
+    }
+  }
+
+  function checkPlayerBulletsVsEnemies() {
+    // Mark hits first, then filter afterwards so we never mutate arrays mid-iteration.
+    for (const b of entities.playerBullets) {
+      for (const e of entities.enemies) {
         if (!e.alive) continue;
         if (rectsOverlap(b, e)) {
           e.alive = false;
           b.hit = true;
-          score += e.scoreValue;
-          spawnExplosion(e.x + e.width / 2, e.y + e.height / 2, '#ffcc55');
+          game.score += e.scoreValue;
+          spawnExplosion(e.x + e.width / 2, e.y + e.height / 2, colorForEnemyType(e.type));
         }
       }
     }
-    playerBullets = playerBullets.filter((b) => !b.hit);
-    enemies = enemies.filter((e) => e.alive);
+    entities.playerBullets = entities.playerBullets.filter((b) => !b.hit);
+    entities.enemies = entities.enemies.filter((e) => e.alive);
+  }
 
-    if (!player.alive) return;
-
-    // enemy bullets vs player
-    if (player.invulnerableTimer <= 0) {
-      for (const b of enemyBullets) {
-        if (rectsOverlap(b, player)) {
-          b.hit = true;
-          hitPlayer();
-        }
+  function checkEnemyBulletsVsPlayer() {
+    for (const b of entities.enemyBullets) {
+      if (rectsOverlap(b, entities.player)) {
+        b.hit = true;
+        hitPlayer();
       }
-      enemyBullets = enemyBullets.filter((b) => !b.hit);
-
-      // enemy collision with player
-      for (const e of enemies) {
-        if (rectsOverlap(e, player)) {
-          e.alive = false;
-          spawnExplosion(e.x + e.width / 2, e.y + e.height / 2, '#ff5555');
-          hitPlayer();
-        }
-      }
-      enemies = enemies.filter((e) => e.alive);
     }
+    entities.enemyBullets = entities.enemyBullets.filter((b) => !b.hit);
+  }
+
+  function checkEnemiesVsPlayer() {
+    for (const e of entities.enemies) {
+      if (rectsOverlap(e, entities.player)) {
+        e.alive = false;
+        spawnExplosion(e.x + e.width / 2, e.y + e.height / 2, colorForEnemyType(e.type));
+        hitPlayer();
+      }
+    }
+    entities.enemies = entities.enemies.filter((e) => e.alive);
   }
 
   function hitPlayer() {
-    lives--;
-    player.invulnerableTimer = 90;
-    spawnExplosion(player.x + player.width / 2, player.y + player.height / 2, '#66ccff');
-    if (lives <= 0) {
-      player.alive = false;
-      state = STATE_GAME_OVER;
+    const p = entities.player;
+    game.lives--;
+    p.invulnerableTimer = CONFIG.invulnerabilityFrames;
+    game.shakeTimer = CONFIG.hitShakeFrames;
+    game.hitFlashTimer = CONFIG.hitFlashFrames;
+    spawnExplosion(p.x + p.width / 2, p.y + p.height / 2, PALETTE.signal);
+    if (game.lives <= 0) {
+      p.alive = false;
+      game.state = STATE_GAME_OVER;
       restartBtn.style.display = 'block';
     }
   }
 
-  function updateDifficulty() {
-    elapsedTime++;
-    difficulty.enemyFireChance = Math.min(0.02, 0.004 + elapsedTime / 300000);
-    difficulty.speedMultiplier = 1 + elapsedTime / 5400;
-  }
-
-  function updateStars() {
-    for (const s of stars) {
-      s.y += s.speed;
-      if (s.y > HEIGHT) {
-        s.y = 0;
-        s.x = Math.random() * WIDTH;
-      }
-    }
-  }
-
+  // ==========================================================================
+  // Main update orchestrator
+  // ==========================================================================
   function update() {
-    if (state !== STATE_PLAYING) return;
-    frameCount++;
-    updatePlayer();
-    updateBullets();
+    if (game.state !== STATE_PLAYING) return;
+    game.frameCount++;
+    updatePlayerMovement();
+    updateProjectiles();
     updateSpawning();
     updateEnemies();
     checkCollisions();
     updateParticles();
     updateDifficulty();
-    updateStars();
+    updateStarfield();
+    updateEffects();
   }
 
-  // ---------- Draw ----------
-  function drawStars() {
-    ctx.fillStyle = '#05060a';
-    ctx.fillRect(0, 0, WIDTH, HEIGHT);
-    ctx.fillStyle = '#ffffff';
-    for (const s of stars) {
-      ctx.globalAlpha = 0.5 + s.size / 4;
+  // ==========================================================================
+  // Rendering
+  // ==========================================================================
+  function drawBackground() {
+    const gradient = ctx.createLinearGradient(0, 0, 0, CONFIG.height);
+    gradient.addColorStop(0, PALETTE.void);
+    gradient.addColorStop(1, PALETTE.nebula);
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, CONFIG.width, CONFIG.height);
+
+    ctx.fillStyle = PALETTE.nebula;
+    for (const s of starfield.far) {
+      ctx.globalAlpha = 0.5;
+      ctx.fillRect(s.x, s.y, s.size, s.size);
+    }
+    ctx.fillStyle = PALETTE.signal;
+    for (const s of starfield.near) {
+      ctx.globalAlpha = 0.35 + s.size / 6;
       ctx.fillRect(s.x, s.y, s.size, s.size);
     }
     ctx.globalAlpha = 1;
   }
 
   function drawPlayer() {
-    if (!player.alive) return;
-    if (player.invulnerableTimer > 0 && Math.floor(player.invulnerableTimer / 4) % 2 === 0) {
-      return; // flicker effect
+    const p = entities.player;
+    if (!p.alive) return;
+    if (p.invulnerableTimer > 0 && Math.floor(p.invulnerableTimer / 4) % 2 === 0) {
+      return; // flicker while invulnerable
     }
-    ctx.fillStyle = '#4ad2ff';
+
+    const x = p.x;
+    const y = p.y;
+    const w = p.width;
+    const h = p.height;
+
+    // Engine flame, drawn first so the hull overlaps its base.
+    ctx.fillStyle = PALETTE.solar;
     ctx.beginPath();
-    ctx.moveTo(player.x + player.width / 2, player.y);
-    ctx.lineTo(player.x, player.y + player.height);
-    ctx.lineTo(player.x + player.width, player.y + player.height);
+    ctx.moveTo(x + w * 0.5, y + h + 8);
+    ctx.lineTo(x + w * 0.36, y + h - 4);
+    ctx.lineTo(x + w * 0.64, y + h - 4);
     ctx.closePath();
     ctx.fill();
-    // engine glow
-    ctx.fillStyle = '#ff9944';
-    ctx.fillRect(player.x + player.width / 2 - 4, player.y + player.height, 8, 5);
+
+    // Swept-wing interceptor silhouette, kept inside the (x, y, w, h) hitbox.
+    ctx.fillStyle = PALETTE.signal;
+    ctx.beginPath();
+    ctx.moveTo(x + w * 0.5, y);                 // nose
+    ctx.lineTo(x + w * 0.72, y + h * 0.41);      // right shoulder
+    ctx.lineTo(x + w, y + h * 0.76);             // right wingtip
+    ctx.lineTo(x + w * 0.64, y + h * 0.65);      // right inner notch
+    ctx.lineTo(x + w * 0.7, y + h);              // right base
+    ctx.lineTo(x + w * 0.5, y + h * 0.82);       // engine notch center
+    ctx.lineTo(x + w * 0.3, y + h);              // left base
+    ctx.lineTo(x + w * 0.36, y + h * 0.65);      // left inner notch
+    ctx.lineTo(x, y + h * 0.76);                 // left wingtip
+    ctx.lineTo(x + w * 0.28, y + h * 0.41);      // left shoulder
+    ctx.closePath();
+    ctx.fill();
+
+    // Dark canopy accent for depth.
+    ctx.fillStyle = PALETTE.void;
+    ctx.beginPath();
+    ctx.ellipse(x + w * 0.5, y + h * 0.36, w * 0.1, h * 0.14, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawEmberDrone(e) {
+    // Downward stealth-chevron: swept wings with a concave nose.
+    const x = e.x, y = e.y, w = e.width, h = e.height;
+    ctx.fillStyle = PALETTE.ember;
+    ctx.beginPath();
+    ctx.moveTo(0.23 * w + x, 0.18 * h + y);
+    ctx.lineTo(0.5 * w + x, y);
+    ctx.lineTo(0.77 * w + x, 0.18 * h + y);
+    ctx.lineTo(w + x, 0.36 * h + y);
+    ctx.lineTo(0.6 * w + x, 0.5 * h + y);
+    ctx.lineTo(0.5 * w + x, h + y);
+    ctx.lineTo(0.4 * w + x, 0.5 * h + y);
+    ctx.lineTo(x, 0.36 * h + y);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.void;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0.5 * w + x, 0.15 * h + y);
+    ctx.lineTo(0.5 * w + x, 0.85 * h + y);
+    ctx.stroke();
+  }
+
+  function drawSolarFlyer(e) {
+    // Rounded saucer with a dome and stub fins.
+    const x = e.x, y = e.y, w = e.width, h = e.height;
+    const cx = x + w / 2, cy = y + h / 2;
+    ctx.fillStyle = PALETTE.solar;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, w / 2, h * 0.32, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(cx, y + h * 0.36, w * 0.24, h * 0.28, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(x, cy);
+    ctx.lineTo(x - 4, cy + 4);
+    ctx.lineTo(x + 3, cy + 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(x + w, cy);
+    ctx.lineTo(x + w + 4, cy + 4);
+    ctx.lineTo(x + w - 3, cy + 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.void;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, w / 2, h * 0.32, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  function drawVioletInvader(e) {
+    // Hexagonal drone body with two antenna prongs.
+    const x = e.x, y = e.y, w = e.width, h = e.height;
+    ctx.strokeStyle = PALETTE.nebula;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(x + 0.38 * w, y);
+    ctx.lineTo(x + 0.3 * w, y - 6);
+    ctx.moveTo(x + 0.62 * w, y);
+    ctx.lineTo(x + 0.7 * w, y - 6);
+    ctx.stroke();
+
+    ctx.fillStyle = PALETTE.violet;
+    ctx.beginPath();
+    ctx.moveTo(x + 0.27 * w, y);
+    ctx.lineTo(x + 0.73 * w, y);
+    ctx.lineTo(x + w, y + 0.4 * h);
+    ctx.lineTo(x + 0.73 * w, y + h);
+    ctx.lineTo(x + 0.27 * w, y + h);
+    ctx.lineTo(x, y + 0.4 * h);
+    ctx.closePath();
+    ctx.fill();
   }
 
   function drawEnemy(e) {
     if (e.type === 'straight') {
-      ctx.fillStyle = '#ff5566';
-      ctx.beginPath();
-      ctx.moveTo(e.x + e.width / 2, e.y + e.height);
-      ctx.lineTo(e.x, e.y);
-      ctx.lineTo(e.x + e.width, e.y);
-      ctx.closePath();
-      ctx.fill();
+      drawEmberDrone(e);
     } else if (e.type === 'zigzag') {
-      ctx.fillStyle = '#ffaa33';
-      ctx.beginPath();
-      ctx.arc(e.x + e.width / 2, e.y + e.height / 2, e.width / 2, 0, Math.PI * 2);
-      ctx.fill();
-    } else if (e.type === 'formation') {
-      ctx.fillStyle = '#bb66ff';
-      ctx.fillRect(e.x, e.y, e.width, e.height);
+      drawSolarFlyer(e);
+    } else {
+      drawVioletInvader(e);
     }
   }
 
-  function drawBullets() {
-    ctx.fillStyle = '#aaffaa';
-    for (const b of playerBullets) {
+  function drawProjectiles() {
+    // Player bullets: soft glow + short trail behind (below, since they travel up).
+    ctx.shadowColor = PALETTE.signal;
+    ctx.shadowBlur = 8;
+    ctx.fillStyle = PALETTE.signal;
+    for (const b of entities.playerBullets) {
+      ctx.globalAlpha = 0.35;
+      ctx.fillRect(b.x, b.y + b.height * 0.4, b.width, b.height * 1.6);
+      ctx.globalAlpha = 1;
       ctx.fillRect(b.x, b.y, b.width, b.height);
     }
-    ctx.fillStyle = '#ff4444';
-    for (const b of enemyBullets) {
+
+    // Enemy bullets: same treatment in the ember accent, trailing above (they travel down).
+    ctx.shadowColor = PALETTE.ember;
+    ctx.fillStyle = PALETTE.ember;
+    for (const b of entities.enemyBullets) {
+      ctx.globalAlpha = 0.35;
+      ctx.fillRect(b.x, b.y - b.height * 0.6, b.width, b.height * 1.6);
+      ctx.globalAlpha = 1;
       ctx.fillRect(b.x, b.y, b.width, b.height);
     }
+    ctx.shadowBlur = 0;
   }
 
   function drawParticles() {
-    for (const p of particles) {
-      ctx.globalAlpha = Math.max(0, p.life / 30);
-      ctx.fillStyle = p.color;
-      ctx.fillRect(p.x, p.y, 3, 3);
+    for (const p of entities.particles) {
+      const progress = p.life / p.maxLife;
+      if (p.kind === 'flash') {
+        ctx.globalAlpha = Math.max(0, progress);
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, (1 - progress) * 18 + 2, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.globalAlpha = Math.max(0, progress);
+        ctx.fillStyle = p.color;
+        ctx.fillRect(p.x, p.y, 3, 3);
+      }
     }
     ctx.globalAlpha = 1;
   }
 
   function drawHud() {
-    ctx.fillStyle = '#ffffff';
-    ctx.font = '18px monospace';
+    ctx.fillStyle = PALETTE.signal;
+    ctx.font = `18px ${CONFIG.font}`;
     ctx.textAlign = 'left';
-    ctx.fillText('Score: ' + score, 10, 25);
+    ctx.fillText('Score: ' + game.score, 10, 25);
     ctx.textAlign = 'right';
-    ctx.fillText('Lives: ' + Math.max(0, lives), WIDTH - 10, 25);
+    ctx.fillText('Lives: ' + Math.max(0, game.lives), CONFIG.width - 10, 25);
     ctx.textAlign = 'left';
   }
 
-  function drawGameOver() {
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
-    ctx.fillRect(0, 0, WIDTH, HEIGHT);
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 36px monospace';
+  function drawGameOverOverlay() {
+    ctx.fillStyle = 'rgba(7, 9, 18, 0.75)';
+    ctx.fillRect(0, 0, CONFIG.width, CONFIG.height);
+    ctx.fillStyle = PALETTE.signal;
+    ctx.font = `bold 36px ${CONFIG.font}`;
     ctx.textAlign = 'center';
-    ctx.fillText('GAME OVER', WIDTH / 2, HEIGHT / 2 - 60);
-    ctx.font = '22px monospace';
-    ctx.fillText('Score: ' + score, WIDTH / 2, HEIGHT / 2 - 20);
+    ctx.fillText('GAME OVER', CONFIG.width / 2, CONFIG.height / 2 - 60);
+    ctx.font = `22px ${CONFIG.font}`;
+    ctx.fillText('Score: ' + game.score, CONFIG.width / 2, CONFIG.height / 2 - 20);
     ctx.textAlign = 'left';
+  }
+
+  function drawHitFlash() {
+    if (game.hitFlashTimer <= 0) return;
+    const alpha = (game.hitFlashTimer / CONFIG.hitFlashFrames) * 0.35;
+    ctx.fillStyle = PALETTE.ember;
+    ctx.globalAlpha = alpha;
+    ctx.fillRect(0, 0, CONFIG.width, CONFIG.height);
+    ctx.globalAlpha = 1;
+  }
+
+  function getShakeOffset() {
+    if (game.shakeTimer <= 0) return { x: 0, y: 0 };
+    const magnitude = (game.shakeTimer / CONFIG.hitShakeFrames) * 6;
+    return {
+      x: (Math.random() * 2 - 1) * magnitude,
+      y: (Math.random() * 2 - 1) * magnitude,
+    };
   }
 
   function draw() {
-    drawStars();
-    for (const e of enemies) drawEnemy(e);
-    drawBullets();
+    ctx.clearRect(0, 0, CONFIG.width, CONFIG.height);
+
+    // Screen shake is a render-only camera offset - it never touches entity
+    // positions, so it cannot change collision outcomes.
+    const shake = getShakeOffset();
+    ctx.save();
+    ctx.translate(shake.x, shake.y);
+
+    drawBackground();
+    for (const e of entities.enemies) drawEnemy(e);
+    drawProjectiles();
     drawParticles();
     drawPlayer();
     drawHud();
-    if (state === STATE_GAME_OVER) {
-      drawGameOver();
+
+    ctx.restore();
+
+    drawHitFlash();
+    if (game.state === STATE_GAME_OVER) {
+      drawGameOverOverlay();
     }
   }
 
-  // ---------- Loop ----------
+  // ==========================================================================
+  // Main loop
+  // ==========================================================================
   function loop() {
     update();
     draw();
     requestAnimationFrame(loop);
   }
 
-  restartBtn.addEventListener('click', () => {
-    formations = [];
-    initGame();
-  });
-
+  setupInput();
   initGame();
   loop();
 })();
