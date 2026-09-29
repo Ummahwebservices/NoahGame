@@ -1,0 +1,520 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1080, height=1920" />
+    <title>Space Shooter Trailer</title>
+    <script src="vendor/gsap.min.js"></script>
+    <style>
+      @font-face {
+        font-family: "Big Shoulders Display";
+        src: url("fonts/BigShouldersDisplay.woff2") format("woff2");
+        font-weight: 100 900;
+      }
+      @font-face {
+        font-family: "JetBrains Mono";
+        src: url("fonts/JetBrainsMono.woff2") format("woff2");
+        font-weight: 100 800;
+      }
+      @font-face {
+        font-family: "Instrument Sans";
+        src: url("fonts/InstrumentSans-500.woff2") format("woff2");
+        font-weight: 500;
+      }
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        width: 1080px;
+        height: 1920px;
+        overflow: hidden;
+        background: #05060a;
+      }
+      #root {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #05060a;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+      }
+      #world {
+        position: absolute;
+        inset: 0;
+      }
+      #world canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+    </style>
+  </head>
+  <body>
+    <div
+      id="root"
+      data-composition-id="main"
+      data-start="0"
+      data-duration="35"
+      data-width="1080"
+      data-height="1920"
+    >
+      <div id="world" class="clip" data-start="0" data-duration="35" data-track-index="0">
+        <canvas id="stage" width="1080" height="1920" data-layout-allow-overflow></canvas>
+      </div>
+    </div>
+    <script>
+      (function () {
+        // Everything on screen is a pure function of timeline time t (seconds).
+        // Shapes, colors and numbers come from the game in ../index.html.
+        var W = 1080, H = 1920, K = 2.25; // game is 480 wide, so 1 game px = 2.25 video px
+        var FPS = 30;
+        var C = {
+          void: "#05060a", cyan: "#4ad2ff", engine: "#ff9944", red: "#ff5566", orange: "#ffaa33",
+          violet: "#bb66ff", green: "#aaffaa", gold: "#ffcc55", enemyShot: "#ff4444",
+          ink: "#e6eaf2", mute: "#8790a6", line: "#1b2131", button: "#1a1f2e"
+        };
+        var DISPLAY = '"Big Shoulders Display", Impact, sans-serif';
+        var MONO = '"JetBrains Mono", ui-monospace, monospace';
+        var BODY = '"Instrument Sans", Arial, sans-serif';
+
+        var SHOTS = [
+          { start: 0, end: 3, draw: shotStarfield },
+          { start: 3, end: 6, draw: shotLaunch },
+          { start: 6, end: 10, draw: shotHostiles },
+          { start: 10, end: 15, draw: shotContact },
+          { start: 15, end: 19, draw: shotZigzag },
+          { start: 19, end: 24, draw: shotFormation },
+          { start: 24, end: 28, draw: shotHit },
+          { start: 28, end: 32, draw: shotRamp },
+          { start: 32, end: 35, draw: shotTitle }
+        ];
+
+        var canvas = document.getElementById("stage");
+        var g = canvas.getContext("2d");
+
+        // ---------- math ----------
+        function prand(n) { var x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); }
+        function clamp01(x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
+        function p3o(x) { x = clamp01(x); return 1 - Math.pow(1 - x, 3); }
+        function backOut(x) { x = clamp01(x); var s = 1.70158; x -= 1; return x * x * ((s + 1) * x + s) + 1; }
+        function lerp(a, b, x) { return a + (b - a) * x; }
+        function frameOf(t) { return Math.floor(t * FPS + 1e-6); }
+
+        // Star travel: normal speed, then accelerating through the Ramp shot (28 to 32 s).
+        function starFactor(t) { if (t < 28 || t >= 32) return 1; return 1 + 0.75 * (t - 28); }
+        function starDistance(t) {
+          if (t < 28) return t;
+          if (t < 32) { var s = t - 28; return 28 + s + 0.375 * s * s; }
+          return 38 + (t - 32);
+        }
+
+        // ---------- drawing primitives ----------
+        function clear() { g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.fillStyle = C.void; g.fillRect(0, 0, W, H); }
+
+        function stars(t, alpha) {
+          var d = starDistance(t), f = starFactor(t);
+          g.fillStyle = "#ffffff";
+          for (var i = 0; i < 80; i++) {
+            var size = prand(i * 5.3) * 2 + 0.5;               // game: 0.5 to 2.5
+            var speed = (prand(i * 9.1) * 1.2 + 0.3) * 60 * K; // game: 0.3 to 1.5 px per frame
+            var x = prand(i * 3.1) * W;
+            var y = (prand(i * 7.7) * H + speed * d) % H;
+            var s = size * K * 0.8;
+            var len = f > 1.05 ? s + speed * 0.06 * (f - 1) * 3 : s;
+            g.globalAlpha = (0.5 + size / 4) * 0.85 * alpha / (len > s ? 1 + (f - 1) * 0.8 : 1);
+            g.fillRect(x, y - len + s, s, len);
+          }
+          g.globalAlpha = 1;
+        }
+
+        function ship(cx, top, k, alpha, t) {
+          var w = 28 * k, h = 34 * k;
+          g.globalAlpha = alpha == null ? 1 : alpha;
+          g.fillStyle = C.cyan;
+          g.beginPath(); g.moveTo(cx, top); g.lineTo(cx - w / 2, top + h); g.lineTo(cx + w / 2, top + h); g.closePath(); g.fill();
+          var flick = t == null ? 1 : 0.75 + 0.5 * prand(frameOf(t) * 1.7);
+          g.fillStyle = C.engine;
+          g.fillRect(cx - 4 * k, top + h, 8 * k, 5 * k * flick);
+          g.globalAlpha = 1;
+        }
+        function straight(cx, cy, k) {
+          var w = 26 * k, h = 22 * k;
+          g.fillStyle = C.red;
+          g.beginPath(); g.moveTo(cx, cy + h / 2); g.lineTo(cx - w / 2, cy - h / 2); g.lineTo(cx + w / 2, cy - h / 2); g.closePath(); g.fill();
+        }
+        function orb(cx, cy, k) { g.fillStyle = C.orange; g.beginPath(); g.arc(cx, cy, 13 * k, 0, Math.PI * 2); g.fill(); }
+        function block(cx, cy, k) { g.fillStyle = C.violet; g.fillRect(cx - 13 * k, cy - 11 * k, 26 * k, 22 * k); }
+        function enemy(type, cx, cy, k) { if (type === "zigzag") orb(cx, cy, k); else if (type === "formation") block(cx, cy, k); else straight(cx, cy, k); }
+        function bullet(cx, y, color) { g.fillStyle = color; g.fillRect(cx - 2 * K, y, 4 * K, 12 * K); }
+
+        // The game's spawnExplosion: 10 particles, 1 to 4 px per frame, 20 to 30 frame life.
+        function explosion(cx, cy, color, seed, age) {
+          if (age < 0) return;
+          g.fillStyle = color;
+          for (var i = 0; i < 10; i++) {
+            var a = prand(seed + i * 1.3) * Math.PI * 2;
+            var sp = (prand(seed + i * 2.9) * 3 + 1) * 60 * K;
+            var life = (20 + prand(seed + i * 4.1) * 10) / 60;
+            if (age > life) continue;
+            g.globalAlpha = Math.max(0, (life - age) / 0.5);
+            g.fillRect(cx + Math.cos(a) * sp * age, cy + Math.sin(a) * sp * age, 3 * K, 3 * K);
+          }
+          g.globalAlpha = 1;
+        }
+
+        function text(str, x, y, font, color, align, spacing, alpha) {
+          g.font = font; g.fillStyle = color; g.textAlign = align || "left"; g.textBaseline = "alphabetic";
+          g.letterSpacing = (spacing || 0) + "px";
+          g.globalAlpha = alpha == null ? 1 : alpha;
+          g.fillText(str, x, y);
+          g.globalAlpha = 1; g.letterSpacing = "0px";
+        }
+        function hud(score, lives) {
+          text("SCORE " + String(score).padStart(4, "0"), 60, 150, "500 38px " + MONO, C.ink, "left", 3);
+          text("LIVES " + lives, W - 60, 150, "500 38px " + MONO, C.ink, "right", 3);
+        }
+        function caption(str, color, lt) {
+          var a = p3o(lt / 0.25);
+          text(str, W / 2, 1790 + (1 - a) * 20, "700 44px " + MONO, color, "center", 6, a);
+        }
+        function dashedPath(pts, color, width) {
+          g.save(); g.setLineDash([16, 14]); g.strokeStyle = color; g.globalAlpha = 0.55; g.lineWidth = width || 3;
+          g.beginPath();
+          for (var i = 0; i < pts.length; i++) { if (i) g.lineTo(pts[i][0], pts[i][1]); else g.moveTo(pts[i][0], pts[i][1]); }
+          g.stroke(); g.restore();
+        }
+
+        // ---------- 01 Starfield ----------
+        function shotStarfield(lt, t) {
+          stars(t, p3o(lt / 0.8));
+          var full = "80 STARS · 1 SHIP · 3 LIVES";
+          var typeStart = 0.6;
+          var n = Math.max(0, Math.min(full.length, frameOf(lt - typeStart) + 1));
+          if (lt < typeStart) n = 0;
+          var shown = full.slice(0, n);
+          g.font = "700 46px " + MONO; g.letterSpacing = "6px";
+          var fullW = g.measureText(full).width;
+          var shownW = g.measureText(shown).width;
+          g.letterSpacing = "0px";
+          var x0 = W / 2 - fullW / 2;
+          text(shown, x0, 980, "700 46px " + MONO, C.ink, "left", 6);
+          var typing = n < full.length;
+          if (lt >= typeStart - 0.3 && (typing || Math.floor(lt * 2.5) % 2 === 0)) {
+            g.fillStyle = C.cyan; g.fillRect(x0 + shownW + 6, 938, 26, 52);
+          }
+        }
+
+        // ---------- 02 Launch ----------
+        function shotLaunch(lt, t) {
+          stars(t, 1);
+          text("LAUNCH", W / 2 + 60 - lt * 40, 1180, "900 560px " + DISPLAY, C.cyan, "center", 0, 0.14);
+          var k = 7;
+          var rise = p3o((lt - 0.2) / 1.2);
+          var top = lerp(H + 40, 1060, rise);
+          var trail = clamp01((lt - 0.2) / 0.4);
+          g.fillStyle = C.engine;
+          for (var i = 0; i < 5; i++) {
+            var len = (260 + prand(i * 3.3 + frameOf(t) * 0.7) * 160) * trail;
+            g.globalAlpha = 0.22;
+            g.fillRect(W / 2 - 3 + (i - 2) * 16, top + 34 * k + 40, 6, len);
+          }
+          g.globalAlpha = 1;
+          ship(W / 2, top, k, 1, t);
+          if (lt > 1.4) caption("LAUNCH", C.cyan, lt - 1.4);
+        }
+
+        // ---------- 03 Hostiles ----------
+        var HOSTILES = [["straight", "STRAIGHT", 10], ["zigzag", "ZIGZAG", 15], ["formation", "FORMATION", 25]];
+        function shotHostiles(lt, t) {
+          stars(t, 0.45);
+          var head = p3o(lt / 0.5);
+          text("HOSTILES", 80, 420 - (1 - head) * 40, "900 190px " + DISPLAY, C.ink, "left", 0, head);
+          g.fillStyle = C.line; g.fillRect(80, 470, (W - 160) * head, 3);
+          for (var i = 0; i < HOSTILES.length; i++) {
+            var row = HOSTILES[i];
+            var a = p3o((lt - 0.45 - i * 0.25) / 0.5);
+            var y = 690 + i * 330;
+            var dx = (1 - a) * -120;
+            g.globalAlpha = a;
+            enemy(row[0], 200 + dx, y, 5);
+            g.globalAlpha = 1;
+            text(row[1], 360 + dx, y - 6, "700 110px " + DISPLAY, C.ink, "left", 2, a);
+            var pts = Math.round(row[2] * p3o((lt - 0.6 - i * 0.25) / 0.6));
+            text(String(pts).padStart(2, "0") + " PTS", 364 + dx, y + 70, "500 44px " + MONO, C.mute, "left", 4, a);
+            g.fillStyle = C.line; g.globalAlpha = a; g.fillRect(80, y + 150, W - 160, 2); g.globalAlpha = 1;
+          }
+        }
+
+        // ---------- 04 First contact ----------
+        var SHIP_Y = 1500, BULLET_V = 8 * 60 * K, FIRE_GAP = 0.1; // 6 frame gap at 60 fps = 10 shots/s
+        function contactShipX(lt) { return 540 + 250 * Math.sin(lt * 1.3 + 0.4); }
+        var CONTACT = (function () {
+          var list = [
+            { type: "straight", ts: 0.0, fire: 9, v: 260, score: 10 },
+            { type: "zigzag", ts: 0.6, fire: 20, v: 170, vx: 150, score: 15 },
+            { type: "straight", ts: 2.0, fire: 32, v: 260, score: 10 },
+            { type: "straight", ts: 2.4, fire: 38, v: 260, score: 10 }
+          ];
+          list.forEach(function (e) {
+            var tf = e.fire * FIRE_GAP;
+            e.tk = (SHIP_Y + BULLET_V * tf + 50 + e.v * e.ts) / (BULLET_V + e.v);
+            e.yk = -50 + e.v * (e.tk - e.ts);
+            e.xk = contactShipX(tf);
+            if (e.vx) {
+              var x0 = e.xk - e.vx * (e.tk - e.ts);
+              if (x0 < 80) { e.vx = -e.vx; x0 = e.xk - e.vx * (e.tk - e.ts); }
+              e.x0 = x0;
+            }
+          });
+          return list;
+        })();
+        function contactScore(lt) {
+          var s = 0;
+          CONTACT.forEach(function (e) { if (lt >= e.tk) s += e.score; });
+          return s;
+        }
+        function shotContact(lt, t) {
+          stars(t, 1);
+          var z = 1 + 0.08 * (lt / 5);
+          g.save(); g.translate(540, 1100); g.scale(z, z); g.translate(-540, -1100);
+          var n = Math.floor(lt / FIRE_GAP + 1e-6);
+          for (var i = 0; i <= n; i++) {
+            var tf = i * FIRE_GAP;
+            var y = SHIP_Y - BULLET_V * (lt - tf);
+            if (y < -60) continue;
+            var killed = false;
+            for (var j = 0; j < CONTACT.length; j++) if (CONTACT[j].fire === i && lt >= CONTACT[j].tk) killed = true;
+            if (!killed) bullet(contactShipX(tf), y, C.green);
+          }
+          CONTACT.forEach(function (e, j) {
+            if (lt < e.ts) return;
+            if (lt < e.tk) {
+              var y = -50 + e.v * (lt - e.ts);
+              var x = e.vx ? e.x0 + e.vx * (lt - e.ts) : e.xk;
+              enemy(e.type, x, y, K);
+            } else {
+              explosion(e.xk, e.yk, C.gold, 40 + j * 17, lt - e.tk);
+            }
+          });
+          // One survivor that fires back.
+          if (lt > 3.3) {
+            var sy = -50 + 240 * (lt - 3.3);
+            straight(840, sy, K);
+            if (lt > 3.9) bullet(840, sy - 240 * (lt - 3.9) + 25 + 4 * 60 * K * (lt - 3.9), C.enemyShot);
+          }
+          ship(contactShipX(lt), SHIP_Y, K, 1, t);
+          g.restore();
+          hud(contactScore(lt), 3);
+          if (lt > 0.4) caption("10 SHOTS A SECOND", C.green, lt - 0.4);
+        }
+
+        // ---------- 05 Zigzag ----------
+        var ZL = 110, ZR = 970, ZSPAN = ZR - ZL, ZVX = 420, ZVY = 190;
+        var ZIGS = [{ t0: 0, s0: 40, y0: 180 }, { t0: 0.9, s0: ZSPAN + 120, y0: -60 }];
+        function zigPos(z, tt) {
+          var s = (z.s0 + ZVX * tt) % (2 * ZSPAN);
+          return { x: ZL + (s < ZSPAN ? s : 2 * ZSPAN - s), y: z.y0 + ZVY * tt, s: s };
+        }
+        function shotZigzag(lt, t) {
+          stars(t, 1);
+          var wallL = 64, wallR = W - 64;
+          g.fillStyle = C.line; g.fillRect(wallL - 2, 260, 4, 1340); g.fillRect(wallR - 2, 260, 4, 1340);
+          ZIGS.forEach(function (z) {
+            var tt = lt - z.t0;
+            if (tt < 0) return;
+            var pts = [];
+            var from = Math.max(0, tt - 2.6);
+            for (var s = from; s <= tt + 1e-6; s += 0.04) { var p = zigPos(z, s); pts.push([p.x, p.y]); }
+            dashedPath(pts, C.orange, 4);
+            var p = zigPos(z, tt);
+            var since = (p.s % ZSPAN) / ZVX;
+            if (tt > since - 1e-6 && since < 0.25) {
+              var right = p.s >= ZSPAN;
+              g.fillStyle = C.orange; g.globalAlpha = 1 - since / 0.25;
+              g.fillRect((right ? wallR : wallL) - 4, p.y - 90, 8, 180);
+              g.globalAlpha = 1;
+            }
+            orb(p.x, p.y, K * 1.4);
+          });
+          ship(540, SHIP_Y, K, 1, t);
+          hud(45, 3);
+          if (lt > 0.3) caption("THEY BOUNCE", C.orange, lt - 0.3);
+        }
+
+        // ---------- 06 Formation ----------
+        var F_SPACING = 50 * K, F_DROP = 14 * K, F_SPEED = 1.2 * 60 * K * 1.6, F_STEP = 1 / 8;
+        function formationState(lt) {
+          var q = Math.floor(lt / F_STEP + 1e-6);
+          var ox = 0, dir = 1, drops = 0, lastDrop = -99;
+          var left0 = 540 - 2 * F_SPACING - 13 * K, right0 = 540 + 2 * F_SPACING + 13 * K;
+          for (var i = 0; i < q; i++) {
+            var nx = ox + dir * F_SPEED * F_STEP;
+            if (left0 + nx <= 70 || right0 + nx >= W - 70) { dir = -dir; drops++; lastDrop = (i + 1) * F_STEP; }
+            else ox = nx;
+          }
+          return { ox: ox, drops: drops, lastDrop: lastDrop };
+        }
+        function shotFormation(lt, t) {
+          stars(t, 1);
+          var st = formationState(lt);
+          var enter = p3o(lt / 0.6);
+          var baseY = lerp(-120, 520, enter) + st.drops * F_DROP + 0.4 * 60 * K * lt * 0.6;
+          var xs = [];
+          for (var i = 0; i < 5; i++) xs.push(540 + (i - 2) * F_SPACING + st.ox);
+          var grid = clamp01((lt - 0.5) / 0.6) * 0.22;
+          g.strokeStyle = C.violet; g.lineWidth = 2; g.globalAlpha = grid;
+          for (i = 0; i < 5; i++) { g.beginPath(); g.moveTo(xs[i], baseY - 260); g.lineTo(xs[i], baseY + 300); g.stroke(); }
+          g.globalAlpha = 1;
+          for (i = 0; i < 5; i++) block(xs[i], baseY - (i % 2) * 20 * K, K * 1.3);
+          var lab = clamp01((lt - 0.8) / 0.4);
+          g.globalAlpha = lab; g.strokeStyle = C.violet; g.lineWidth = 3;
+          g.beginPath(); g.moveTo(xs[0] + 6, baseY - 150); g.lineTo(xs[1] - 6, baseY - 150); g.stroke();
+          g.globalAlpha = 1;
+          text("50 PX", (xs[0] + xs[1]) / 2, baseY - 170, "500 30px " + MONO, C.mute, "center", 3, lab);
+          var since = lt - st.lastDrop;
+          if (since >= 0 && since < 0.6) {
+            var a = 1 - since / 0.6;
+            text("↓ 14 PX", W - 80, baseY + 130, "700 44px " + MONO, C.violet, "right", 4, a);
+          }
+          ship(540, SHIP_Y, K, 1, t);
+          hud(45, 3);
+          if (lt > 0.3) caption("THEY MARCH. THEY DROP.", C.violet, lt - 0.3);
+        }
+
+        // ---------- 07 Hit ----------
+        var HIT_BV = 700, HIT_FIRE = 0.1, HIT_EY = 420;
+        var HIT_T = HIT_FIRE + (SHIP_Y - (HIT_EY + 25)) / HIT_BV;
+        function shotHit(lt, t) {
+          var since = lt - HIT_T;
+          var shakeX = 0, shakeY = 0;
+          if (since >= 0 && since < 8 / FPS) {
+            var f = frameOf(since);
+            shakeX = (prand(f * 3.7) * 2 - 1) * 6 * K; shakeY = (prand(f * 5.1) * 2 - 1) * 6 * K;
+          }
+          g.save(); g.translate(shakeX, shakeY);
+          stars(t, 1);
+          if (since >= 0) {
+            var s = backOut((since - 0.1) / 0.35), a = clamp01((since - 0.1) / 0.15);
+            var sc = lerp(1.4, 1, s);
+            g.save(); g.translate(540, 1080); g.scale(sc, sc);
+            g.globalAlpha = a; g.strokeStyle = C.red; g.lineWidth = 8;
+            g.font = "900 1000px " + DISPLAY; g.textAlign = "center"; g.textBaseline = "alphabetic";
+            g.strokeText("2", 0, 360);
+            g.restore(); g.globalAlpha = 1;
+          }
+          straight(540, HIT_EY + 30 * lt, K);
+          if (lt >= HIT_FIRE && since < 0) bullet(540, HIT_EY + 25 + HIT_BV * (lt - HIT_FIRE), C.enemyShot);
+          if (since >= 0) explosion(540, SHIP_Y + 38, C.cyan, 91, since);
+          var visible = true;
+          if (since >= 0 && since < 1.5) visible = Math.floor(since * 60 / 4) % 2 === 1;
+          if (visible) ship(540, SHIP_Y, K, 1, t);
+          g.restore();
+          if (since >= 0) { g.fillStyle = "rgba(255, 68, 68, 0.06)"; g.fillRect(0, 0, W, H); }
+          if (since >= 0 && since < 1 / FPS) { g.fillStyle = "rgba(255, 68, 68, 0.4)"; g.fillRect(0, 0, W, H); }
+          hud(45, since >= 0 ? 2 : 3);
+          if (since > 0.2) caption("LIVES 2", C.red, since - 0.2);
+        }
+
+        // ---------- 08 Ramp ----------
+        function shotRamp(lt, t) {
+          stars(t, 1);
+          var cut = Math.min(7, Math.floor(lt / 0.5 + 1e-6));
+          var inCut = lt - cut * 0.5;
+          var count = 3 + cut * 2;
+          var mult = 1 + p3o(lt / 3.6);
+          for (var i = 0; i < count; i++) {
+            var seed = cut * 100 + i;
+            var type = i % 3 === 0 ? "straight" : i % 3 === 1 ? "zigzag" : "formation";
+            var x = 90 + prand(seed * 1.1) * (W - 180);
+            var y = 240 + prand(seed * 2.3) * 480 + 300 * mult * inCut;
+            enemy(type, x, y, K * 0.9);
+          }
+          var panelA = p3o(lt / 0.3);
+          g.globalAlpha = 0.8 * panelA; g.fillStyle = C.void; g.fillRect(70, 820, W - 140, 440); g.globalAlpha = 1;
+          g.strokeStyle = C.line; g.lineWidth = 2; g.globalAlpha = panelA; g.strokeRect(70, 820, W - 140, 440); g.globalAlpha = 1;
+          text("SPEED", 110, 890, "500 34px " + MONO, C.mute, "left", 6, panelA);
+          text("×" + mult.toFixed(2), 104, 1060, "700 170px " + MONO, C.gold, "left", 0, panelA);
+          var gx0 = 110, gx1 = W - 110, gy0 = 1190, gy1 = 1120;
+          var prog = clamp01(lt / 3.6);
+          g.strokeStyle = C.gold; g.lineWidth = 5; g.globalAlpha = panelA;
+          g.beginPath(); g.moveTo(gx0, gy0); g.lineTo(lerp(gx0, gx1, prog), lerp(gy0, gy1, prog)); g.stroke();
+          g.globalAlpha = 1;
+          text("0 F", gx0, 1235, "500 26px " + MONO, C.mute, "left", 2, panelA);
+          text("3,600 F", gx1, 1235, "500 26px " + MONO, C.mute, "right", 2, panelA);
+          ship(540 + 160 * Math.sin(lt * 5), SHIP_Y, K, 1, t);
+          if (inCut < 1 / FPS && cut > 0) { g.fillStyle = "rgba(255, 255, 255, 0.10)"; g.fillRect(0, 0, W, H); }
+          hud(45 + cut * 25, 2);
+          if (lt > 0.3) caption("IT ONLY GETS FASTER", C.gold, lt - 0.3);
+        }
+
+        // ---------- 09 Title ----------
+        function risingWord(word, cx, baseline, font, color, startT, lt) {
+          g.font = font; g.letterSpacing = "0px";
+          var total = g.measureText(word).width, x = cx - total / 2;
+          for (var i = 0; i < word.length; i++) {
+            var ch = word[i], w = g.measureText(ch).width;
+            var a = p3o((lt - startT - i * 0.04) / 0.5);
+            text(ch, x, baseline + (1 - a) * 90, font, color, "left", 0, a);
+            x += w;
+          }
+        }
+        function shotTitle(lt, t) {
+          if (lt < 0.2) {
+            stars(t, 0.5);
+            g.fillStyle = "rgba(0, 0, 0, 0.6)"; g.fillRect(0, 0, W, H);
+            text("GAME OVER", W / 2, 900, "700 110px " + MONO, "#ffffff", "center", 4);
+            text("Score: " + (45 + 7 * 25), W / 2, 1010, "500 60px " + MONO, "#ffffff", "center");
+            return;
+          }
+          stars(t, 1);
+          text("GAME OVER", W / 2, 520, "700 36px " + MONO, C.mute, "center", 14, p3o((lt - 0.25) / 0.4));
+          risingWord("SPACE", W / 2, 880, "900 280px " + DISPLAY, C.ink, 0.25, lt);
+          risingWord("SHOOTER", W / 2, 1150, "900 280px " + DISPLAY, C.cyan, 0.45, lt);
+          text("Arrow keys to move. Space to fire.", W / 2, 1270, "500 46px " + BODY, C.mute, "center", 0, p3o((lt - 1.0) / 0.4));
+          var bw = 380, bh = 116, bx = W / 2 - bw / 2, by = 1360;
+          var bA = p3o((lt - 1.1) / 0.3);
+          g.globalAlpha = bA; g.fillStyle = C.button; g.fillRect(bx, by, bw, bh); g.globalAlpha = 1;
+          var per = 2 * (bw + bh), drawn = per * p3o((lt - 1.2) / 0.7);
+          g.strokeStyle = C.cyan; g.lineWidth = 5;
+          // Border draws on clockwise from the top-left corner.
+          var corners = [[bx, by], [bx + bw, by], [bx + bw, by + bh], [bx, by + bh], [bx, by]];
+          var left = drawn;
+          g.beginPath(); g.moveTo(bx, by);
+          for (var i = 1; i < corners.length && left > 0; i++) {
+            var p0 = corners[i - 1], p1 = corners[i];
+            var len = Math.abs(p1[0] - p0[0]) + Math.abs(p1[1] - p0[1]);
+            var f = Math.min(1, left / len);
+            g.lineTo(lerp(p0[0], p1[0], f), lerp(p0[1], p1[1], f));
+            left -= len;
+          }
+          if (drawn > 0) g.stroke();
+          text("PLAY", W / 2, by + 76, "700 52px " + MONO, "#ffffff", "center", 10, p3o((lt - 1.6) / 0.3));
+          ship(W / 2, 1600, K * 1.2, p3o((lt - 1.4) / 0.4), t);
+        }
+
+        function draw(t) {
+          clear();
+          var shot = SHOTS[SHOTS.length - 1];
+          for (var i = 0; i < SHOTS.length; i++) { if (t < SHOTS[i].end) { shot = SHOTS[i]; break; } }
+          shot.draw(t - shot.start, t);
+        }
+
+        function build() {
+          var tl = gsap.timeline({ paused: true });
+          var proxy = { t: 0 };
+          tl.to(proxy, { t: 35, duration: 35, ease: "none", onUpdate: function () { draw(proxy.t); } }, 0);
+          draw(0);
+          window.__timelines["main"] = tl;
+        }
+
+        var loads = [
+          '900 100px "Big Shoulders Display"', '700 40px "JetBrains Mono"', '500 40px "JetBrains Mono"', '500 40px "Instrument Sans"'
+        ].map(function (f) { return document.fonts.load(f); });
+        Promise.all(loads).then(build, build);
+      })();
+    </script>
+  </body>
+</html>
