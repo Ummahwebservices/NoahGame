@@ -1,11 +1,11 @@
 # NoahGame
 
-Browser games, each in a single HTML file. To play one, download the file and open it in Chrome, Edge, Safari or Firefox.
+Browser games, each in a single HTML file. Play them online with the links below, or download a file and open it in Chrome, Edge, Safari or Firefox.
 
-| Game | File |
-| --- | --- |
-| Space Shooter | [`index.html`](index.html) |
-| Robot Rescue 3D | [`robot-rescue-3d/index.html`](robot-rescue-3d/index.html) |
+| Game | Play online | File |
+| --- | --- | --- |
+| Space Shooter | [Play Space Shooter](https://ummahwebservices.github.io/NoahGame/) | [`index.html`](index.html) |
+| Robot Rescue 3D | [Play Robot Rescue 3D](https://ummahwebservices.github.io/NoahGame/robot-rescue-3d/) | [`robot-rescue-3d/index.html`](robot-rescue-3d/index.html) |
 
 ## Robot Rescue 3D
 
@@ -30,4 +30,4 @@ The game plays offline. Three.js 0.170.0 (MIT License) is built into the file, a
 
 On phones and tablets, touch buttons appear on screen.
 
-To start at a given level, add `?level=N` (1 to 30) to the end of the address in the browser bar. For example, `?level=30` goes straight to Titan Bot.
+To start at a given level, add `?level=N` (1 to 30) to the end of the address in the browser bar. For example, [this link](https://ummahwebservices.github.io/NoahGame/robot-rescue-3d/?level=30) starts the game at Level 30 to fight Titan Bot.
